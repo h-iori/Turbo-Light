@@ -15,8 +15,8 @@ class MiuiLightsBinderTest {
     fun `scaleColorBrightness scales RGB channels at 0_5 and preserves alpha`() {
         val red = 0xFFFF0000.toInt()
         val scaled = MiuiLightsBinder.scaleColorBrightness(red, 0.5f)
-        // 255 * 0.5 = 127.5 -> 128 (0x80)
-        assertEquals(0xFF800000.toInt(), scaled)
+        // effective = 0.35 + 0.65 * 0.5 = 0.675; 255 * 0.675 = 172.125 -> 172 (0xAC)
+        assertEquals(0xFFAC0000.toInt(), scaled)
     }
 
     @Test

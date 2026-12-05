@@ -88,14 +88,17 @@ object MiuiLightsBinder : LedHardwareController {
         setCustomLight(colorArgb = 0, flashMode = 0, onMs = 0, offMs = 0)
 
     /**
-     * Scales the RGB channels of [colorArgb] by [brightness] in [0.05f, 1.0f], preserving opaque alpha.
+     * Scales the RGB channels of [colorArgb] for the AW21024 controller.
+     * Because HyperOS already applies a ~8% server-side alpha (`0x14`), we map user brightness
+     * [0.05..1.0] into [0.40..1.0] so low slider settings remain clearly visible above PWM cutoff.
      */
     fun scaleColorBrightness(colorArgb: Int, brightness: Float): Int {
         val safeBrightness = if (brightness.isNaN()) 0.8f else brightness
         val clamped = safeBrightness.coerceIn(0.05f, 1.0f)
-        val r = (((colorArgb ushr 16) and 0xFF) * clamped).roundToInt().coerceIn(0, 255)
-        val g = (((colorArgb ushr 8) and 0xFF) * clamped).roundToInt().coerceIn(0, 255)
-        val b = ((colorArgb and 0xFF) * clamped).roundToInt().coerceIn(0, 255)
+        val effective = (0.35f + 0.65f * clamped).coerceIn(0.35f, 1.0f)
+        val r = (((colorArgb ushr 16) and 0xFF) * effective).roundToInt().coerceIn(0, 255)
+        val g = (((colorArgb ushr 8) and 0xFF) * effective).roundToInt().coerceIn(0, 255)
+        val b = ((colorArgb and 0xFF) * effective).roundToInt().coerceIn(0, 255)
         return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
     }
 }

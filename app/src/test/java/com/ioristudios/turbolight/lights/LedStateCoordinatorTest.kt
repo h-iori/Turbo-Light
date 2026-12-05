@@ -58,6 +58,7 @@ class LedStateCoordinatorTest {
         )
 
         coordinator.onNotificationPosted("k1", "com.other.app")
+        advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.NONE, coordinator.activeMode.value)
         assertTrue(hardware.calls.isEmpty())
@@ -83,28 +84,32 @@ class LedStateCoordinatorTest {
             )
         )
         coordinator.onBatteryStateChanged(level = 15, charging = false)
+        advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.LOW_BATTERY, coordinator.activeMode.value)
 
         // Notification overrides low battery
         coordinator.onNotificationPosted("k1", "com.whatsapp")
+        advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.NOTIFICATION, coordinator.activeMode.value)
 
         // Unlocking marks notification seen and falls back to low battery
         coordinator.onDeviceUnlocked()
+        advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.LOW_BATTERY, coordinator.activeMode.value)
         coordinator.shutdown()
     }
 
     @Test
-    fun `low battery respects screenOnEnabled and stops when charging`() = runTest {
+    fun `low battery uses blinking breath capped at 45 pct and stops when charging`() = runTest {
         val hardware = FakeLedHardware()
         val coordinator = LedStateCoordinator(backgroundScope, hardware)
         coordinator.onSettingsChanged(
             LedSettings(
                 notificationLightEnabled = false,
+                masterBrightness = 1.0f,
                 lowBatteryEnabled = true,
                 lowBatteryThreshold = 20,
                 screenOnEnabled = false
@@ -113,8 +118,15 @@ class LedStateCoordinatorTest {
 
         coordinator.onScreenStateChanged(screenOn = false)
         coordinator.onBatteryStateChanged(level = 18, charging = false)
+        advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.LOW_BATTERY, coordinator.activeMode.value)
+        assertEquals(LedStateCoordinator.FLASH_MODE_BREATH, hardware.calls.last().flashMode)
+        val expectedCappedRed = MiuiLightsBinder.scaleColorBrightness(
+            LedSettings.LOW_BATTERY_RED_ARGB,
+            LedSettings.LOW_BATTERY_MAX_BRIGHTNESS
+        )
+        assertEquals(expectedCappedRed, hardware.calls.last().colorArgb)
 
         // Screen turns ON -> low battery pauses
         coordinator.onScreenStateChanged(screenOn = true)
@@ -123,6 +135,7 @@ class LedStateCoordinatorTest {
 
         // Screen turns OFF -> low battery resumes
         coordinator.onScreenStateChanged(screenOn = false)
+        advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.LOW_BATTERY, coordinator.activeMode.value)
 
@@ -163,42 +176,84 @@ class LedStateCoordinatorTest {
     }
 
     @Test
-    fun `unlocked device suppresses notification and hardware breathing stops on unlock`() = runTest {
-        var unlocked = true
+    fun `refresh tick re-dispatches and auto-stop timeout stops alert`() = runTest {
+        var unlocked = false
+        var refreshScheduled = 0
+        var autoStopScheduled = 0
         val hardware = FakeLedHardware()
-        val coordinator = LedStateCoordinator(backgroundScope, hardware) { unlocked }
+        val coordinator = LedStateCoordinator(
+            scope = backgroundScope,
+            hardware = hardware,
+            onScheduleRefresh = { refreshScheduled++ },
+            onScheduleAutoStop = { autoStopScheduled++ },
+            isDeviceUnlocked = { unlocked }
+        )
         coordinator.onSettingsChanged(
             LedSettings(
                 selectedPackages = setOf("com.whatsapp"),
                 lightingBehavior = LightingBehavior.BLINKING,
                 blinkSpeedMs = 800,
+                autoStopTimeoutMinutes = 30,
                 screenOnEnabled = false,
                 repeatUntilSeen = true,
                 lowBatteryEnabled = false
             )
         )
 
-        // While unlocked with screenOnEnabled=false, notification is ignored
-        coordinator.onNotificationPosted("k1", "com.whatsapp")
-        runCurrent()
-        assertEquals(ActiveLedMode.NONE, coordinator.activeMode.value)
-        assertTrue(hardware.calls.isEmpty())
-
-        // Lock device -> hardware breathing starts with a single packed call
-        unlocked = false
         coordinator.onNotificationPosted("k2", "com.whatsapp")
         advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.NOTIFICATION, coordinator.activeMode.value)
         assertEquals(1, hardware.calls.size)
-        assertEquals(LedStateCoordinator.FLASH_MODE_BREATH, hardware.calls.first().flashMode)
+        assertEquals(1, refreshScheduled)
+        assertEquals(1, autoStopScheduled)
 
-        // Unlock stops notification within 150ms slice and calls turnOff
-        unlocked = true
-        advanceTimeBy(200)
+        // Refresh alarm tick re-dispatches and reschedules
+        coordinator.onRefreshTick()
+        advanceTimeBy(50)
+        runCurrent()
+        assertEquals(2, hardware.calls.size)
+        assertEquals(2, refreshScheduled)
+
+        // Auto-stop timeout clears alert
+        coordinator.onAutoStopTimeout()
         runCurrent()
         assertEquals(ActiveLedMode.NONE, coordinator.activeMode.value)
-        assertTrue(hardware.turnOffCount >= 2)
+        coordinator.shutdown()
+    }
+
+    @Test
+    fun `dnd suppresses alerts and low battery then resumes low battery when dnd ends`() = runTest {
+        val hardware = FakeLedHardware()
+        val coordinator = LedStateCoordinator(backgroundScope, hardware)
+        coordinator.onSettingsChanged(
+            LedSettings(
+                selectedPackages = setOf("com.whatsapp"),
+                lowBatteryEnabled = true,
+                lowBatteryThreshold = 20,
+                screenOnEnabled = true
+            )
+        )
+        coordinator.onBatteryStateChanged(level = 15, charging = false)
+        advanceTimeBy(50)
+        runCurrent()
+        assertEquals(ActiveLedMode.LOW_BATTERY, coordinator.activeMode.value)
+
+        // DND ON -> pauses low battery and ignores notifications
+        coordinator.onDndStateChanged(true)
+        runCurrent()
+        assertEquals(ActiveLedMode.NONE, coordinator.activeMode.value)
+
+        coordinator.onNotificationPosted("k1", "com.whatsapp")
+        advanceTimeBy(50)
+        runCurrent()
+        assertEquals(ActiveLedMode.NONE, coordinator.activeMode.value)
+
+        // DND OFF -> low battery resumes
+        coordinator.onDndStateChanged(false)
+        advanceTimeBy(50)
+        runCurrent()
+        assertEquals(ActiveLedMode.LOW_BATTERY, coordinator.activeMode.value)
         coordinator.shutdown()
     }
 
@@ -217,36 +272,35 @@ class LedStateCoordinatorTest {
             )
         )
 
-        // Low battery active
         coordinator.onBatteryStateChanged(level = 15, charging = false)
+        advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.LOW_BATTERY, coordinator.activeMode.value)
 
-        // Notification overrides low battery
         coordinator.onNotificationPosted("n1", "com.whatsapp")
+        advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.NOTIFICATION, coordinator.activeMode.value)
 
-        // Missed call overrides notification with white color
         coordinator.onMissedCallPosted("m1")
         advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.MISSED_CALL, coordinator.activeMode.value)
         assertEquals(LedStateCoordinator.MISSED_CALL_WHITE_ARGB, hardware.calls.last().colorArgb)
 
-        // Another notification arriving does not override active missed call
         coordinator.onNotificationPosted("n2", "com.whatsapp")
+        advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.MISSED_CALL, coordinator.activeMode.value)
 
-        // Removing missed call falls back to unseen notification
         coordinator.onNotificationRemoved("m1")
+        advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.NOTIFICATION, coordinator.activeMode.value)
 
-        // Removing notifications falls back to low battery
         coordinator.onNotificationRemoved("n1")
         coordinator.onNotificationRemoved("n2")
+        advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.LOW_BATTERY, coordinator.activeMode.value)
         coordinator.shutdown()

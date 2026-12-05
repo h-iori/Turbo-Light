@@ -1,7 +1,10 @@
 package com.ioristudios.turbolight.service
 
+import android.app.AlarmManager
 import android.app.KeyguardManager
 import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -11,6 +14,7 @@ import android.content.pm.PackageManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
@@ -18,7 +22,6 @@ import com.ioristudios.turbolight.data.SettingsRepository
 import com.ioristudios.turbolight.lights.LedStateCoordinator
 import com.ioristudios.turbolight.lights.MiuiLightsBinder
 import java.util.concurrent.Executors
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.Job
@@ -31,16 +34,23 @@ import kotlinx.coroutines.launch
 
 /**
  * System-bound NotificationListenerService that hosts [LedStateCoordinator] on a
- * single-threaded FIFO dispatcher, monitors screen/unlock/battery broadcasts,
- * and drives the camera ring LED without any foreground service notification.
+ * single-threaded FIFO dispatcher, uses AlarmManager duty-cycling + burst wake-locks,
+ * respects Do Not Disturb (DND), and drives the camera ring LED without a permanent notification.
  */
 class LedNotificationListenerService : NotificationListenerService() {
 
+    @Volatile
+    private var isStarting = false
     private var eventDispatcher: ExecutorCoroutineDispatcher? = null
     private var listenerScope: CoroutineScope? = null
     private var coordinator: LedStateCoordinator? = null
     private var delayedUnlockJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile
     private var receiverRegistered = false
+
+    private val actionRefresh: String by lazy { "$packageName.ACTION_LED_REFRESH" }
+    private val actionAutoStop: String by lazy { "$packageName.ACTION_LED_AUTO_STOP" }
 
     private val systemEventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -84,6 +94,23 @@ class LedNotificationListenerService : NotificationListenerService() {
                         }
                     }
                 }
+                NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED -> {
+                    val dndActive = isDndCurrentlyActive()
+                    Log.d(TAG, "DND changed dndActive=$dndActive")
+                    scope.launch {
+                        activeCoordinator.onDndStateChanged(dndActive)
+                    }
+                }
+                actionRefresh -> {
+                    scope.launch {
+                        activeCoordinator.onRefreshTick()
+                    }
+                }
+                actionAutoStop -> {
+                    scope.launch {
+                        activeCoordinator.onAutoStopTimeout()
+                    }
+                }
             }
         }
     }
@@ -106,6 +133,16 @@ class LedNotificationListenerService : NotificationListenerService() {
         isConnected = false
         stopCoordinator()
         super.onDestroy()
+    }
+
+    override fun onInterruptionFilterChanged(interruptionFilter: Int) {
+        super.onInterruptionFilterChanged(interruptionFilter)
+        val dndActive = interruptionFilter != INTERRUPTION_FILTER_ALL
+        val activeCoordinator = coordinator ?: return
+        val scope = listenerScope ?: return
+        scope.launch {
+            activeCoordinator.onDndStateChanged(dndActive)
+        }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -154,7 +191,8 @@ class LedNotificationListenerService : NotificationListenerService() {
     }
 
     private fun startCoordinatorIfNeeded() {
-        if (coordinator != null) return
+        if (coordinator != null || isStarting) return
+        isStarting = true
         val dispatcher = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "TurboLight-Events").apply { isDaemon = true }
         }.asCoroutineDispatcher()
@@ -163,47 +201,63 @@ class LedNotificationListenerService : NotificationListenerService() {
         val newCoordinator = LedStateCoordinator(
             scope = scope,
             hardware = MiuiLightsBinder,
+            onAcquireBurstWakeLock = { durationMs -> acquireBurstWakeLock(durationMs) },
+            onReleaseBurstWakeLock = { releaseBurstWakeLock() },
+            onScheduleRefresh = { delayMs -> scheduleAlarm(actionRefresh, REQ_REFRESH, delayMs) },
+            onCancelRefresh = { cancelAlarm(actionRefresh, REQ_REFRESH) },
+            onScheduleAutoStop = { delayMs -> scheduleAlarm(actionAutoStop, REQ_AUTO_STOP, delayMs) },
+            onCancelAutoStop = { cancelAlarm(actionAutoStop, REQ_AUTO_STOP) },
             isDeviceUnlocked = { isScreenActivelyOn() }
         )
 
         eventDispatcher = dispatcher
         listenerScope = scope
+        registerSystemReceivers()
 
         scope.launch {
-            val initial = settingsRepo.settingsFlow.first()
-            newCoordinator.onSettingsChanged(initial)
-            seedInitialDeviceStateSync(newCoordinator)
-            coordinator = newCoordinator
-            registerSystemReceivers()
+            try {
+                val initial = settingsRepo.settingsFlow.first()
+                newCoordinator.onSettingsChanged(initial)
+                seedInitialDeviceStateSync(newCoordinator)
+                coordinator = newCoordinator
+                isStarting = false
 
-            settingsRepo.settingsFlow.collect { updated ->
-                newCoordinator.onSettingsChanged(updated)
+                settingsRepo.settingsFlow.collect { updated ->
+                    newCoordinator.onSettingsChanged(updated)
+                }
+            } catch (t: Throwable) {
+                isStarting = false
+                Log.e(TAG, "startCoordinatorIfNeeded failed", t)
             }
         }
     }
 
     private fun stopCoordinator() {
+        isStarting = false
         delayedUnlockJob?.cancel()
         delayedUnlockJob = null
+        cancelAlarm(actionRefresh, REQ_REFRESH)
+        cancelAlarm(actionAutoStop, REQ_AUTO_STOP)
         if (receiverRegistered) {
             runCatching { unregisterReceiver(systemEventReceiver) }
             receiverRegistered = false
         }
         val activeCoordinator = coordinator
+        val oldDispatcher = eventDispatcher
         coordinator = null
+        eventDispatcher = null
         listenerScope?.cancel()
         listenerScope = null
+        releaseBurstWakeLock()
         if (activeCoordinator != null) {
             Thread {
                 kotlinx.coroutines.runBlocking {
                     runCatching { activeCoordinator.shutdown() }
                 }
-                eventDispatcher?.close()
-                eventDispatcher = null
+                oldDispatcher?.close()
             }.start()
         } else {
-            eventDispatcher?.close()
-            eventDispatcher = null
+            oldDispatcher?.close()
         }
     }
 
@@ -214,9 +268,12 @@ class LedNotificationListenerService : NotificationListenerService() {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_USER_PRESENT)
             addAction(Intent.ACTION_BATTERY_CHANGED)
+            addAction(NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED)
+            addAction(actionRefresh)
+            addAction(actionAutoStop)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(systemEventReceiver, filter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(systemEventReceiver, filter, RECEIVER_EXPORTED)
         } else {
             registerReceiver(systemEventReceiver, filter)
         }
@@ -225,14 +282,67 @@ class LedNotificationListenerService : NotificationListenerService() {
 
     private suspend fun seedInitialDeviceStateSync(target: LedStateCoordinator) {
         val screenOn = isScreenActivelyOn()
+        val dndActive = isDndCurrentlyActive()
         val stickyBattery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = stickyBattery?.let { extractBatteryPercent(it) } ?: -1
         val charging = stickyBattery?.let { isBatteryCharging(it) } ?: false
 
+        target.onDndStateChanged(dndActive)
         target.onScreenStateChanged(screenOn)
         if (level >= 0) {
             target.onBatteryStateChanged(level, charging)
         }
+    }
+
+    private fun scheduleAlarm(action: String, requestCode: Int, delayMs: Long) {
+        val alarmManager = getSystemService(AlarmManager::class.java) ?: return
+        val pending = buildAlarmPendingIntent(action, requestCode)
+        val triggerAt = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(1000L)
+        val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
+        if (canExact) {
+            alarmManager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pending)
+        } else {
+            alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pending)
+        }
+    }
+
+    private fun cancelAlarm(action: String, requestCode: Int) {
+        val alarmManager = getSystemService(AlarmManager::class.java) ?: return
+        val pending = buildAlarmPendingIntent(action, requestCode)
+        alarmManager.cancel(pending)
+    }
+
+    private fun buildAlarmPendingIntent(action: String, requestCode: Int): PendingIntent {
+        val intent = Intent(action).setPackage(packageName)
+        return PendingIntent.getBroadcast(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    @Synchronized
+    private fun acquireBurstWakeLock(durationMs: Long) {
+        if (wakeLock == null) {
+            val pm = getSystemService(PowerManager::class.java) ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TurboLight::BurstLock").apply {
+                setReferenceCounted(false)
+            }
+        }
+        wakeLock?.acquire(durationMs.coerceIn(100L, 2000L))
+    }
+
+    @Synchronized
+    private fun releaseBurstWakeLock() {
+        if (wakeLock?.isHeld == true) {
+            runCatching { wakeLock?.release() }
+        }
+    }
+
+    private fun isDndCurrentlyActive(): Boolean {
+        val nm = getSystemService(NotificationManager::class.java) ?: return false
+        return nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
     }
 
     private fun isScreenActivelyOn(): Boolean {
@@ -260,6 +370,9 @@ class LedNotificationListenerService : NotificationListenerService() {
 
     companion object {
         private const val TAG = "LedNotifListener"
+        private const val REQ_REFRESH = 2001
+        private const val REQ_AUTO_STOP = 2002
+
         private val DIALER_PACKAGES = setOf(
             "com.google.android.dialer",
             "com.android.dialer",

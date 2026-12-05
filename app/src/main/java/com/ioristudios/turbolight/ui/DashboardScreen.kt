@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -75,16 +76,19 @@ fun DashboardScreen(
     isBinderAvailable: Boolean,
     isNotificationAccessGranted: Boolean,
     isBatteryOptimizationIgnored: Boolean,
+    isExactAlarmsGranted: Boolean,
     isTestingLed: Boolean,
     onSaveChanges: () -> Unit,
     onDiscardChanges: () -> Unit,
     onTestLed: () -> Unit,
     onOpenNotificationAccess: () -> Unit,
     onRequestBatteryUnrestricted: () -> Unit,
+    onRequestExactAlarms: () -> Unit,
     onOpenAutostartSettings: () -> Unit,
     onOpenAppPicker: () -> Unit,
     onNotificationLightToggle: (Boolean) -> Unit,
     onRepeatUntilSeenToggle: (Boolean) -> Unit,
+    onAutoStopTimeoutChange: (Int) -> Unit,
     onMasterColorChange: (Int) -> Unit,
     onMasterBrightnessChange: (Float) -> Unit,
     onLightingBehaviorChange: (LightingBehavior) -> Unit,
@@ -127,6 +131,7 @@ fun DashboardScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .navigationBarsPadding()
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -181,6 +186,14 @@ fun DashboardScreen(
                     failText = "Optimize Off",
                     actionLabel = if (!isBatteryOptimizationIgnored) "Allow" else null,
                     onAction = onRequestBatteryUnrestricted
+                )
+                StatusRow(
+                    label = "Exact Alarms (Duty Cycle)",
+                    ok = isExactAlarmsGranted,
+                    okText = "Granted",
+                    failText = "Recommended",
+                    actionLabel = if (!isExactAlarmsGranted) "Grant" else null,
+                    onAction = onRequestExactAlarms
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -332,6 +345,25 @@ fun DashboardScreen(
                     onCheckedChange = onRepeatUntilSeenToggle
                 )
 
+                if (settings.repeatUntilSeen) {
+                    Text("Auto-Stop Timeout", style = MaterialTheme.typography.bodyLarge)
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        LedSettings.AUTO_STOP_OPTIONS_MINUTES.forEachIndexed { index, mins ->
+                            SegmentedButton(
+                                selected = settings.autoStopTimeoutMinutes == mins,
+                                enabled = settings.notificationLightEnabled,
+                                onClick = { onAutoStopTimeoutChange(mins) },
+                                shape = SegmentedButtonDefaults.itemShape(
+                                    index = index,
+                                    count = LedSettings.AUTO_STOP_OPTIONS_MINUTES.size
+                                )
+                            ) {
+                                Text(if (mins == 0) "Off" else "${mins}m")
+                            }
+                        }
+                    }
+                }
+
                 HorizontalDivider()
 
                 Row(
@@ -358,7 +390,7 @@ fun DashboardScreen(
                 }
 
                 Text(
-                    text = "Missed calls automatically flash White (no app selection needed). Priority: Missed Call > Notification > Low Battery.",
+                    text = "Missed calls automatically flash White (no app selection needed). Pauses automatically during Do Not Disturb. Priority: Missed Call > Notification > Low Battery.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -368,7 +400,7 @@ fun DashboardScreen(
             SectionCard(title = "Low-Battery Indicator", icon = Icons.Default.BatteryAlert) {
                 SwitchRow(
                     title = "Enable Low-Battery Light",
-                    subtitle = "Steady red ring when battery drops to threshold",
+                    subtitle = "Blinking red ring when battery drops to threshold",
                     checked = settings.lowBatteryEnabled,
                     onCheckedChange = onLowBatteryToggle
                 )
@@ -394,7 +426,7 @@ fun DashboardScreen(
                             .background(Color.Red)
                     )
                     Text(
-                        text = "Fixed steady red using Master Brightness. Stops when charging starts or battery rises above ${settings.lowBatteryThreshold}%. Native HyperOS charging LED is left untouched.",
+                        text = "Blinking red (capped at 45% brightness to save power). Respects Screen ON & Do Not Disturb. Stops when charging starts or battery rises above ${settings.lowBatteryThreshold}%. Native HyperOS charging LED is left untouched.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

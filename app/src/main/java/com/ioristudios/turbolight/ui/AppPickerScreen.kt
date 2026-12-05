@@ -56,11 +56,12 @@ fun AppPickerScreen(
 ) {
     var query by remember { mutableStateOf("") }
 
-    val filtered = remember(apps, query, selectedPackages) {
+    val initialSelected = remember(apps) { selectedPackages }
+    val filtered = remember(apps, query, initialSelected) {
         val q = query.trim().lowercase()
         apps
             .filter { q.isEmpty() || it.appName.lowercase().contains(q) || it.packageName.lowercase().contains(q) }
-            .sortedWith(compareByDescending<InstalledAppInfo> { it.packageName in selectedPackages }.thenBy { it.appName.lowercase() })
+            .sortedWith(compareByDescending<InstalledAppInfo> { it.packageName in initialSelected }.thenBy { it.appName.lowercase() })
     }
 
     Scaffold(

@@ -2,10 +2,12 @@ package com.ioristudios.turbolight.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -14,7 +16,10 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
-private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "turbo5_led_prefs")
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "turbo5_led_prefs",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 
 /**
  * Persists and streams [LedSettings] via Jetpack DataStore.
@@ -30,6 +35,7 @@ class SettingsRepository(private val context: Context) {
         val BLINK_SPEED_MS = intPreferencesKey("blink_speed_ms")
         val LEGACY_ON_DURATION_MS = intPreferencesKey("on_duration_ms")
         val LEGACY_OFF_INTERVAL_MS = intPreferencesKey("off_interval_ms")
+        val AUTO_STOP_TIMEOUT_MINUTES = intPreferencesKey("auto_stop_timeout_minutes")
         val SCREEN_ON_ENABLED = booleanPreferencesKey("screen_on_enabled")
         val REPEAT_UNTIL_SEEN = booleanPreferencesKey("repeat_until_seen")
         val LOW_BATTERY_ENABLED = booleanPreferencesKey("low_battery_enabled")
@@ -48,17 +54,24 @@ class SettingsRepository(private val context: Context) {
                 if (oldOn != null && oldOff != null) oldOn + oldOff else LedSettings.DEFAULT_BLINK_SPEED_MS
             }
 
+        val safeBrightness = (prefs[Keys.MASTER_BRIGHTNESS] ?: 0.8f).let {
+            if (it.isNaN()) 0.8f else it
+        }
         LedSettings(
             notificationLightEnabled = prefs[Keys.NOTIFICATION_LIGHT_ENABLED] ?: true,
             selectedPackages = prefs[Keys.SELECTED_PACKAGES] ?: emptySet(),
             masterColorArgb = prefs[Keys.MASTER_COLOR_ARGB] ?: 0xFF00AAFF.toInt(),
-            masterBrightness = (prefs[Keys.MASTER_BRIGHTNESS] ?: 0.8f)
-                .coerceIn(LedSettings.MIN_BRIGHTNESS, LedSettings.MAX_BRIGHTNESS),
+            masterBrightness = safeBrightness.coerceIn(
+                LedSettings.MIN_BRIGHTNESS,
+                LedSettings.MAX_BRIGHTNESS
+            ),
             lightingBehavior = behavior,
             blinkSpeedMs = migratedBlinkSpeed.coerceIn(
                 LedSettings.MIN_BLINK_SPEED_MS,
                 LedSettings.MAX_BLINK_SPEED_MS
             ),
+            autoStopTimeoutMinutes = (prefs[Keys.AUTO_STOP_TIMEOUT_MINUTES]
+                ?: LedSettings.DEFAULT_AUTO_STOP_MINUTES).coerceAtLeast(0),
             screenOnEnabled = prefs[Keys.SCREEN_ON_ENABLED] ?: false,
             repeatUntilSeen = prefs[Keys.REPEAT_UNTIL_SEEN] ?: true,
             lowBatteryEnabled = prefs[Keys.LOW_BATTERY_ENABLED] ?: true,
@@ -82,6 +95,7 @@ class SettingsRepository(private val context: Context) {
             )
             prefs.remove(Keys.LEGACY_ON_DURATION_MS)
             prefs.remove(Keys.LEGACY_OFF_INTERVAL_MS)
+            prefs[Keys.AUTO_STOP_TIMEOUT_MINUTES] = settings.autoStopTimeoutMinutes.coerceAtLeast(0)
             prefs[Keys.SCREEN_ON_ENABLED] = settings.screenOnEnabled
             prefs[Keys.REPEAT_UNTIL_SEEN] = settings.repeatUntilSeen
             prefs[Keys.LOW_BATTERY_ENABLED] = settings.lowBatteryEnabled

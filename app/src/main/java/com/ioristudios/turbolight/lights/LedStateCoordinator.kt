@@ -9,6 +9,7 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,6 +18,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 enum class ActiveLedMode {
     NONE,
@@ -26,14 +28,23 @@ enum class ActiveLedMode {
 }
 
 /**
- * Coordinates priority arbitration and lifecycle across:
+ * Coordinates priority arbitration and power-efficient duty-cycling across:
  * 1. Missed Call (White, highest priority)
  * 2. Notification (User-selected apps & color)
- * 3. Low-Battery (Steady Red, lowest priority)
+ * 3. Low-Battery (Blinking Red capped at 45% brightness, lowest priority)
+ *
+ * Uses short burst wake-locks + AlarmManager 25s refresh ticks so the CPU can
+ * enter deep sleep while the AW21024 controller runs hardware breathing autonomously.
  */
 class LedStateCoordinator(
     private val scope: CoroutineScope,
     private val hardware: LedHardwareController,
+    private val onAcquireBurstWakeLock: (Long) -> Unit = {},
+    private val onReleaseBurstWakeLock: () -> Unit = {},
+    private val onScheduleRefresh: (Long) -> Unit = {},
+    private val onCancelRefresh: () -> Unit = {},
+    private val onScheduleAutoStop: (Long) -> Unit = {},
+    private val onCancelAutoStop: () -> Unit = {},
     private val isDeviceUnlocked: () -> Boolean = { false }
 ) {
     private val mutex = Mutex()
@@ -41,22 +52,23 @@ class LedStateCoordinator(
 
     private var settings = LedSettings()
     private var isScreenOn = false
+    private var isDndActive = false
     private var batteryLevel = -1
     private var isCharging = false
 
     private val activeUnseenMissedCallKeys = mutableSetOf<String>()
     private val activeUnseenNotificationKeys = mutableSetOf<String>()
 
-    private var alertJob: Job? = null
-    private var activeAlertType: ActiveLedMode = ActiveLedMode.NONE
-    private var lowBatteryJob: Job? = null
+    private var singleShotJob: Job? = null
     private var lowBatteryAppliedBrightness: Float = -1f
+    private var lowBatteryAppliedBlinkSpeed: Int = -1
     private var lowBatteryAppliedScreenOn: Boolean = false
 
     private val _activeMode = MutableStateFlow(ActiveLedMode.NONE)
     val activeMode: StateFlow<ActiveLedMode> = _activeMode.asStateFlow()
 
     suspend fun onSettingsChanged(newSettings: LedSettings) {
+        var dispatchRequest: HardwareDispatch? = null
         var shouldTurnOff = false
         mutex.withLock {
             val oldSettings = settings
@@ -65,416 +77,497 @@ class LedStateCoordinator(
             if (!settings.notificationLightEnabled) {
                 activeUnseenMissedCallKeys.clear()
                 activeUnseenNotificationKeys.clear()
-                cancelAlertLocked()
-            } else if (alertJob?.isActive == true) {
+                cancelSingleShotLocked()
+                onCancelAutoStop()
+            } else if (hasActiveAlertLocked()) {
                 val alertSettingsChanged =
                     oldSettings.masterColorArgb != newSettings.masterColorArgb ||
                     oldSettings.masterBrightness != newSettings.masterBrightness ||
                     oldSettings.lightingBehavior != newSettings.lightingBehavior ||
                     oldSettings.blinkSpeedMs != newSettings.blinkSpeedMs ||
+                    oldSettings.autoStopTimeoutMinutes != newSettings.autoStopTimeoutMinutes ||
                     oldSettings.screenOnEnabled != newSettings.screenOnEnabled ||
                     oldSettings.repeatUntilSeen != newSettings.repeatUntilSeen
                 if (alertSettingsChanged) {
                     if (!newSettings.screenOnEnabled && (isScreenOn || isDeviceUnlocked())) {
                         activeUnseenMissedCallKeys.clear()
                         activeUnseenNotificationKeys.clear()
-                        cancelAlertLocked()
+                        cancelSingleShotLocked()
+                        onCancelAutoStop()
                     } else {
-                        restartTopAlertIfNeededLocked()
+                        rescheduleAutoStopLocked()
+                        val outcome = evaluateLocked(forceAlertDispatch = true)
+                        dispatchRequest = outcome.dispatch
+                        shouldTurnOff = outcome.turnOff
+                        return@withLock
                     }
                 }
             }
 
             if (!settings.lowBatteryEnabled) {
-                cancelLowBatteryLocked()
+                resetLowBatteryTrackingLocked()
             }
 
-            shouldTurnOff = evaluateStateLocked()
+            val outcome = evaluateLocked(forceAlertDispatch = false)
+            dispatchRequest = outcome.dispatch
+            shouldTurnOff = outcome.turnOff
         }
-        if (shouldTurnOff) {
-            safeHardwareTurnOff()
-        }
+        executeOutcome(dispatchRequest, shouldTurnOff)
     }
 
-    suspend fun onMissedCallPosted(key: String) = mutex.withLock {
-        if (!settings.notificationLightEnabled) {
-            Log.d(TAG, "Ignored missed call: notificationLightEnabled=false")
-            return@withLock
-        }
-        val screenActive = isScreenOn || isDeviceUnlocked()
-        if (screenActive && !settings.screenOnEnabled) {
-            Log.d(TAG, "Ignored missed call: screen is actively ON/unlocked and screenOnEnabled=false")
-            return@withLock
-        }
+    suspend fun onMissedCallPosted(key: String) {
+        var dispatchRequest: HardwareDispatch? = null
+        mutex.withLock {
+            if (!settings.notificationLightEnabled) {
+                Log.d(TAG, "Ignored missed call: notificationLightEnabled=false")
+                return@withLock
+            }
+            if (isDndActive) {
+                Log.d(TAG, "Ignored missed call: DND active")
+                return@withLock
+            }
+            val screenActive = isScreenOn || isDeviceUnlocked()
+            if (screenActive && !settings.screenOnEnabled) {
+                Log.d(TAG, "Ignored missed call: screen is actively ON/unlocked and screenOnEnabled=false")
+                return@withLock
+            }
 
-        val added = activeUnseenMissedCallKeys.add(key)
-        if (activeAlertType == ActiveLedMode.MISSED_CALL && alertJob?.isActive == true) {
-            Log.d(TAG, "Missed call LED already active (added=$added key=$key)")
-            return@withLock
-        }
+            val wasAlreadyMissedCall = _activeMode.value == ActiveLedMode.MISSED_CALL
+            activeUnseenMissedCallKeys.add(key)
+            if (wasAlreadyMissedCall) {
+                Log.d(TAG, "Missed call LED already active (key=$key)")
+                return@withLock
+            }
 
-        Log.i(TAG, "Triggering white missed-call LED key=$key")
-        startAlertLocked(mode = ActiveLedMode.MISSED_CALL, baseColorArgb = MISSED_CALL_WHITE_ARGB)
+            Log.i(TAG, "Triggering white missed-call LED key=$key")
+            rescheduleAutoStopLocked()
+            dispatchRequest = evaluateLocked(forceAlertDispatch = true).dispatch
+        }
+        executeOutcome(dispatchRequest, turnOff = false)
     }
 
-    suspend fun onNotificationPosted(key: String, packageName: String) = mutex.withLock {
-        if (!settings.notificationLightEnabled) {
-            Log.d(TAG, "Ignored $packageName: notificationLightEnabled=false")
-            return@withLock
-        }
-        if (packageName !in settings.selectedPackages) {
-            Log.d(TAG, "Ignored $packageName: not in selectedPackages (${settings.selectedPackages.size})")
-            return@withLock
-        }
-        val screenActive = isScreenOn || isDeviceUnlocked()
-        if (screenActive && !settings.screenOnEnabled) {
-            Log.d(TAG, "Ignored $packageName: screen is actively ON/unlocked and screenOnEnabled=false")
-            return@withLock
-        }
+    suspend fun onNotificationPosted(key: String, packageName: String) {
+        var dispatchRequest: HardwareDispatch? = null
+        mutex.withLock {
+            if (!settings.notificationLightEnabled) {
+                Log.d(TAG, "Ignored $packageName: notificationLightEnabled=false")
+                return@withLock
+            }
+            if (isDndActive) {
+                Log.d(TAG, "Ignored $packageName: DND active")
+                return@withLock
+            }
+            if (packageName !in settings.selectedPackages) {
+                Log.d(TAG, "Ignored $packageName: not in selectedPackages (${settings.selectedPackages.size})")
+                return@withLock
+            }
+            val screenActive = isScreenOn || isDeviceUnlocked()
+            if (screenActive && !settings.screenOnEnabled) {
+                Log.d(TAG, "Ignored $packageName: screen is actively ON/unlocked and screenOnEnabled=false")
+                return@withLock
+            }
 
-        activeUnseenNotificationKeys.add(key)
-        if (activeUnseenMissedCallKeys.isNotEmpty() && activeAlertType == ActiveLedMode.MISSED_CALL && alertJob?.isActive == true) {
-            Log.d(TAG, "Queued notification $packageName behind active missed call")
-            return@withLock
-        }
-        if (activeAlertType == ActiveLedMode.NOTIFICATION && alertJob?.isActive == true) {
-            Log.d(TAG, "Notification LED already active for $packageName key=$key")
-            return@withLock
-        }
+            activeUnseenNotificationKeys.add(key)
+            if (activeUnseenMissedCallKeys.isNotEmpty() && _activeMode.value == ActiveLedMode.MISSED_CALL) {
+                Log.d(TAG, "Queued notification $packageName behind active missed call")
+                return@withLock
+            }
+            if (_activeMode.value == ActiveLedMode.NOTIFICATION) {
+                Log.d(TAG, "Notification LED already active for $packageName key=$key")
+                return@withLock
+            }
 
-        Log.i(TAG, "Triggering notification LED for $packageName key=$key")
-        startAlertLocked(mode = ActiveLedMode.NOTIFICATION, baseColorArgb = settings.masterColorArgb)
+            Log.i(TAG, "Triggering notification LED for $packageName key=$key")
+            rescheduleAutoStopLocked()
+            dispatchRequest = evaluateLocked(forceAlertDispatch = true).dispatch
+        }
+        executeOutcome(dispatchRequest, turnOff = false)
     }
 
     suspend fun onNotificationRemoved(key: String) {
+        var dispatchRequest: HardwareDispatch? = null
         var shouldTurnOff = false
         mutex.withLock {
             val removedMissed = activeUnseenMissedCallKeys.remove(key)
             val removedNotif = activeUnseenNotificationKeys.remove(key)
             if (!removedMissed && !removedNotif) return@withLock
 
-            if (activeUnseenMissedCallKeys.isNotEmpty()) {
-                if (activeAlertType != ActiveLedMode.MISSED_CALL || alertJob?.isActive != true) {
-                    startAlertLocked(ActiveLedMode.MISSED_CALL, MISSED_CALL_WHITE_ARGB)
-                }
-            } else if (activeUnseenNotificationKeys.isNotEmpty()) {
-                if (activeAlertType != ActiveLedMode.NOTIFICATION || alertJob?.isActive != true) {
-                    startAlertLocked(ActiveLedMode.NOTIFICATION, settings.masterColorArgb)
-                }
-            } else {
-                cancelAlertLocked()
-                shouldTurnOff = evaluateStateLocked()
+            if (!hasActiveAlertLocked()) {
+                cancelSingleShotLocked()
+                onCancelAutoStop()
             }
+            val outcome = evaluateLocked(forceAlertDispatch = removedMissed)
+            dispatchRequest = outcome.dispatch
+            shouldTurnOff = outcome.turnOff
         }
-        if (shouldTurnOff) {
-            safeHardwareTurnOff()
+        executeOutcome(dispatchRequest, shouldTurnOff)
+    }
+
+    suspend fun onAutoStopTimeout() {
+        var dispatchRequest: HardwareDispatch? = null
+        var shouldTurnOff = false
+        mutex.withLock {
+            if (!hasActiveAlertLocked() && singleShotJob?.isActive != true) return@withLock
+            Log.i(TAG, "Auto-stop timeout reached; stopping unseen alert")
+            activeUnseenMissedCallKeys.clear()
+            activeUnseenNotificationKeys.clear()
+            cancelSingleShotLocked()
+            onCancelAutoStop()
+            val outcome = evaluateLocked(forceAlertDispatch = false)
+            dispatchRequest = outcome.dispatch
+            shouldTurnOff = outcome.turnOff
         }
+        executeOutcome(dispatchRequest, shouldTurnOff)
+    }
+
+    suspend fun onRefreshTick() {
+        var dispatchRequest: HardwareDispatch? = null
+        var shouldTurnOff = false
+        mutex.withLock {
+            if (!settings.screenOnEnabled && isDeviceUnlocked()) {
+                activeUnseenMissedCallKeys.clear()
+                activeUnseenNotificationKeys.clear()
+                cancelSingleShotLocked()
+                onCancelAutoStop()
+                shouldTurnOff = evaluateLocked(forceAlertDispatch = false).turnOff
+                return@withLock
+            }
+            val mode = _activeMode.value
+            if (mode == ActiveLedMode.NONE) {
+                onCancelRefresh()
+                return@withLock
+            }
+            val outcome = evaluateLocked(
+                forceAlertDispatch = (mode == ActiveLedMode.MISSED_CALL || mode == ActiveLedMode.NOTIFICATION),
+                forceLowBatteryDispatch = (mode == ActiveLedMode.LOW_BATTERY)
+            )
+            dispatchRequest = outcome.dispatch
+            shouldTurnOff = outcome.turnOff
+        }
+        executeOutcome(dispatchRequest, shouldTurnOff)
     }
 
     suspend fun onDeviceUnlocked() {
+        var dispatchRequest: HardwareDispatch? = null
         var shouldTurnOff = false
         mutex.withLock {
-            if (activeUnseenMissedCallKeys.isNotEmpty() || activeUnseenNotificationKeys.isNotEmpty() || alertJob?.isActive == true) {
+            if (hasActiveAlertLocked() || singleShotJob?.isActive == true) {
                 activeUnseenMissedCallKeys.clear()
                 activeUnseenNotificationKeys.clear()
-                cancelAlertLocked()
-                shouldTurnOff = evaluateStateLocked()
-            } else if (!settings.screenOnEnabled && lowBatteryJob?.isActive == true) {
-                shouldTurnOff = evaluateStateLocked()
+                cancelSingleShotLocked()
+                onCancelAutoStop()
+                val outcome = evaluateLocked(forceAlertDispatch = false)
+                dispatchRequest = outcome.dispatch
+                shouldTurnOff = outcome.turnOff
+            } else if (!settings.screenOnEnabled && _activeMode.value == ActiveLedMode.LOW_BATTERY) {
+                shouldTurnOff = evaluateLocked(forceAlertDispatch = false).turnOff
             }
         }
-        if (shouldTurnOff) {
-            safeHardwareTurnOff()
-        }
+        executeOutcome(dispatchRequest, shouldTurnOff)
     }
 
     suspend fun onScreenStateChanged(screenOn: Boolean) {
+        var dispatchRequest: HardwareDispatch? = null
         var shouldTurnOff = false
         mutex.withLock {
             isScreenOn = screenOn
             if (screenOn && !settings.screenOnEnabled) {
                 activeUnseenMissedCallKeys.clear()
                 activeUnseenNotificationKeys.clear()
-                cancelAlertLocked()
+                cancelSingleShotLocked()
+                onCancelAutoStop()
             }
-            shouldTurnOff = evaluateStateLocked()
+            val outcome = evaluateLocked(forceAlertDispatch = false)
+            dispatchRequest = outcome.dispatch
+            shouldTurnOff = outcome.turnOff
         }
-        if (shouldTurnOff) {
-            safeHardwareTurnOff()
+        executeOutcome(dispatchRequest, shouldTurnOff)
+    }
+
+    suspend fun onDndStateChanged(dndActive: Boolean) {
+        var dispatchRequest: HardwareDispatch? = null
+        var shouldTurnOff = false
+        mutex.withLock {
+            if (isDndActive == dndActive) return@withLock
+            isDndActive = dndActive
+            if (dndActive) {
+                cancelSingleShotLocked()
+            }
+            val outcome = evaluateLocked(forceAlertDispatch = !dndActive && hasActiveAlertLocked())
+            dispatchRequest = outcome.dispatch
+            shouldTurnOff = outcome.turnOff
         }
+        executeOutcome(dispatchRequest, shouldTurnOff)
     }
 
     suspend fun onBatteryStateChanged(level: Int, charging: Boolean) {
+        var dispatchRequest: HardwareDispatch? = null
         var shouldTurnOff = false
         mutex.withLock {
             batteryLevel = level
             isCharging = charging
-            shouldTurnOff = evaluateStateLocked()
+            val outcome = evaluateLocked(forceAlertDispatch = false)
+            dispatchRequest = outcome.dispatch
+            shouldTurnOff = outcome.turnOff
         }
-        if (shouldTurnOff) {
-            safeHardwareTurnOff()
+        executeOutcome(dispatchRequest, shouldTurnOff)
+    }
+
+    suspend fun shutdown() {
+        mutex.withLock {
+            activeUnseenMissedCallKeys.clear()
+            activeUnseenNotificationKeys.clear()
+            cancelSingleShotLocked()
+            resetLowBatteryTrackingLocked()
+            onCancelRefresh()
+            onCancelAutoStop()
+            _activeMode.value = ActiveLedMode.NONE
+        }
+        safeHardwareTurnOff()
+    }
+
+    private fun hasActiveAlertLocked(): Boolean =
+        activeUnseenMissedCallKeys.isNotEmpty() || activeUnseenNotificationKeys.isNotEmpty()
+
+    private fun rescheduleAutoStopLocked() {
+        onCancelAutoStop()
+        val mins = settings.autoStopTimeoutMinutes
+        if (mins > 0 && settings.repeatUntilSeen) {
+            onScheduleAutoStop(mins * 60_000L)
         }
     }
 
-    suspend fun shutdown() = mutex.withLock {
-        activeUnseenMissedCallKeys.clear()
-        activeUnseenNotificationKeys.clear()
-        cancelAlertLocked()
-        cancelLowBatteryLocked()
-        hardwareMutex.withLock {
-            hardware.turnOff()
+    private data class EvalOutcome(
+        val dispatch: HardwareDispatch? = null,
+        val turnOff: Boolean = false
+    )
+
+    private data class HardwareDispatch(
+        val mode: ActiveLedMode,
+        val colorArgb: Int,
+        val flashMode: Int,
+        val onMs: Int,
+        val offMs: Int,
+        val singleShotDurationMs: Long? = null
+    )
+
+    private fun evaluateLocked(
+        forceAlertDispatch: Boolean,
+        forceLowBatteryDispatch: Boolean = false
+    ): EvalOutcome {
+        val screenBlocked = !settings.screenOnEnabled && (isScreenOn || isDeviceUnlocked())
+
+        // 1 & 2: Missed Call > Notification
+        val topAlertMode = when {
+            activeUnseenMissedCallKeys.isNotEmpty() -> ActiveLedMode.MISSED_CALL
+            activeUnseenNotificationKeys.isNotEmpty() -> ActiveLedMode.NOTIFICATION
+            else -> null
         }
-        _activeMode.value = ActiveLedMode.NONE
-    }
 
-    private fun restartTopAlertIfNeededLocked() {
-        when {
-            activeUnseenMissedCallKeys.isNotEmpty() ->
-                startAlertLocked(ActiveLedMode.MISSED_CALL, MISSED_CALL_WHITE_ARGB)
-            activeUnseenNotificationKeys.isNotEmpty() ->
-                startAlertLocked(ActiveLedMode.NOTIFICATION, settings.masterColorArgb)
-        }
-    }
+        if (topAlertMode != null && !isDndActive && !screenBlocked && settings.notificationLightEnabled) {
+            resetLowBatteryTrackingLocked()
+            val modeChanged = _activeMode.value != topAlertMode
+            _activeMode.value = topAlertMode
 
-    private fun startAlertLocked(mode: ActiveLedMode, baseColorArgb: Int) {
-        cancelLowBatteryLocked()
-        alertJob?.cancel()
-        activeAlertType = mode
+            if (!modeChanged && !forceAlertDispatch) {
+                return EvalOutcome()
+            }
 
-        val snapshot = settings
-        val scaledColor = MiuiLightsBinder.scaleColorBrightness(
-            baseColorArgb,
-            snapshot.masterBrightness
-        )
-        _activeMode.value = mode
+            val baseColor = if (topAlertMode == ActiveLedMode.MISSED_CALL) {
+                MISSED_CALL_WHITE_ARGB
+            } else {
+                settings.masterColorArgb
+            }
+            val scaledColor = MiuiLightsBinder.scaleColorBrightness(baseColor, settings.masterBrightness)
 
-        alertJob = scope.launch {
-            val myJob = coroutineContext[Job]
-            if (snapshot.repeatUntilSeen) {
-                when (snapshot.lightingBehavior) {
+            return if (settings.repeatUntilSeen) {
+                cancelSingleShotLocked()
+                onScheduleRefresh(HARDWARE_REFRESH_MS)
+                when (settings.lightingBehavior) {
                     LightingBehavior.BLINKING -> {
-                        val (packedOnMs, packedOffMs) = packBreathTimings(snapshot.blinkSpeedMs)
-                        while (isActive) {
-                            if (!snapshot.screenOnEnabled && isDeviceUnlocked()) {
-                                onDeviceUnlocked()
-                                return@launch
-                            }
-                            applyHardwareLight(
-                                colorArgb = scaledColor,
-                                flashMode = FLASH_MODE_BREATH,
-                                onMs = packedOnMs,
-                                offMs = packedOffMs
-                            )
-                            if (delayWithUnlockCheck(HARDWARE_REFRESH_MS, snapshot.screenOnEnabled)) {
-                                onDeviceUnlocked()
-                                return@launch
-                            }
-                        }
+                        val (packedOn, packedOff) = packBreathTimings(settings.blinkSpeedMs)
+                        EvalOutcome(
+                            dispatch = HardwareDispatch(topAlertMode, scaledColor, FLASH_MODE_BREATH, packedOn, packedOff)
+                        )
                     }
                     LightingBehavior.STEADY -> {
-                        while (isActive) {
-                            if (!snapshot.screenOnEnabled && isDeviceUnlocked()) {
-                                onDeviceUnlocked()
-                                return@launch
-                            }
-                            applyHardwareLight(
-                                colorArgb = scaledColor,
-                                flashMode = FLASH_MODE_STEADY,
-                                onMs = HARDWARE_WINDOW_MS,
-                                offMs = 0
-                            )
-                            if (delayWithUnlockCheck(HARDWARE_REFRESH_MS, snapshot.screenOnEnabled)) {
-                                onDeviceUnlocked()
-                                return@launch
-                            }
-                        }
+                        EvalOutcome(
+                            dispatch = HardwareDispatch(topAlertMode, scaledColor, FLASH_MODE_STEADY, HARDWARE_WINDOW_MS, 0)
+                        )
                     }
                 }
             } else {
-                var unlockedEarly = false
-                when (snapshot.lightingBehavior) {
+                onCancelRefresh()
+                when (settings.lightingBehavior) {
                     LightingBehavior.BLINKING -> {
-                        val clampedMs = snapshot.blinkSpeedMs.coerceIn(
+                        val clampedMs = settings.blinkSpeedMs.coerceIn(
                             LedSettings.MIN_BLINK_SPEED_MS,
                             LedSettings.MAX_BLINK_SPEED_MS
                         )
-                        val (packedOnMs, packedOffMs) = packBreathTimings(clampedMs)
-                        applyHardwareLight(
-                            colorArgb = scaledColor,
-                            flashMode = FLASH_MODE_BREATH,
-                            onMs = packedOnMs,
-                            offMs = packedOffMs
+                        val (packedOn, packedOff) = packBreathTimings(clampedMs)
+                        EvalOutcome(
+                            dispatch = HardwareDispatch(
+                                topAlertMode,
+                                scaledColor,
+                                FLASH_MODE_BREATH,
+                                packedOn,
+                                packedOff,
+                                singleShotDurationMs = clampedMs.toLong()
+                            )
                         )
-                        unlockedEarly = delayWithUnlockCheck(clampedMs.toLong(), snapshot.screenOnEnabled)
                     }
                     LightingBehavior.STEADY -> {
-                        applyHardwareLight(
-                            colorArgb = scaledColor,
-                            flashMode = FLASH_MODE_STEADY,
-                            onMs = SINGLE_SHOT_STEADY_MS,
-                            offMs = 0
+                        EvalOutcome(
+                            dispatch = HardwareDispatch(
+                                topAlertMode,
+                                scaledColor,
+                                FLASH_MODE_STEADY,
+                                SINGLE_SHOT_STEADY_MS,
+                                0,
+                                singleShotDurationMs = SINGLE_SHOT_STEADY_MS.toLong()
+                            )
                         )
-                        unlockedEarly = delayWithUnlockCheck(SINGLE_SHOT_STEADY_MS.toLong(), snapshot.screenOnEnabled)
                     }
-                }
-                var shouldTurnOff = false
-                mutex.withLock {
-                    if (alertJob !== myJob) return@withLock
-                    if (unlockedEarly) {
-                        activeUnseenMissedCallKeys.clear()
-                        activeUnseenNotificationKeys.clear()
-                    } else if (mode == ActiveLedMode.MISSED_CALL) {
-                        activeUnseenMissedCallKeys.clear()
-                    } else {
-                        activeUnseenNotificationKeys.clear()
-                    }
-                    alertJob = null
-                    activeAlertType = ActiveLedMode.NONE
-                    if (!unlockedEarly) {
-                        restartTopAlertIfNeededLocked()
-                    }
-                    shouldTurnOff = evaluateStateLocked()
-                }
-                if (shouldTurnOff) {
-                    safeHardwareTurnOff()
                 }
             }
         }
-    }
 
-    private suspend fun applyHardwareLight(
-        colorArgb: Int,
-        flashMode: Int,
-        onMs: Int,
-        offMs: Int
-    ) {
-        hardwareMutex.withLock {
-            if (!coroutineContext.isActive) return
-            hardware.turnOff()
-            delay(HYPER_LIGHTS_SETTLE_MS)
-            if (!coroutineContext.isActive) return
-            hardware.setCustomLight(
-                colorArgb = colorArgb,
-                flashMode = flashMode,
-                onMs = onMs,
-                offMs = offMs
-            )
-        }
-    }
-
-    private suspend fun safeHardwareTurnOff() {
-        hardwareMutex.withLock {
-            hardware.turnOff()
-        }
-    }
-
-    private suspend fun delayWithUnlockCheck(totalMs: Long, screenOnEnabled: Boolean): Boolean {
-        var remaining = totalMs.coerceAtLeast(0L)
-        while (remaining > 0L) {
-            val slice = remaining.coerceAtMost(UNLOCK_CHECK_SLICE_MS)
-            delay(slice)
-            remaining -= slice
-            if (!screenOnEnabled && isDeviceUnlocked()) {
-                return true
-            }
-        }
-        return false
-    }
-
-    /**
-     * Evaluates non-alert state (LOW_BATTERY vs NONE).
-     * Returns true if hardware should be turned OFF (caller must invoke [safeHardwareTurnOff] outside [mutex]).
-     */
-    private fun evaluateStateLocked(): Boolean {
-        if (alertJob?.isActive == true) {
-            _activeMode.value = activeAlertType
-            return false
-        }
-
-        val screenBlocked = !settings.screenOnEnabled && (isScreenOn || isDeviceUnlocked())
+        // 3: Low-Battery (blinking red, capped at 45% brightness)
         val shouldRunLowBattery = settings.lowBatteryEnabled &&
+            !isDndActive &&
             batteryLevel in 0..settings.lowBatteryThreshold &&
             !isCharging &&
             !screenBlocked
 
         if (shouldRunLowBattery) {
-            val needsRestart = lowBatteryJob?.isActive != true ||
-                lowBatteryAppliedBrightness != settings.masterBrightness ||
+            val cappedBrightness = minOf(settings.masterBrightness, LedSettings.LOW_BATTERY_MAX_BRIGHTNESS)
+            val needsDispatch = forceLowBatteryDispatch ||
+                _activeMode.value != ActiveLedMode.LOW_BATTERY ||
+                lowBatteryAppliedBrightness != cappedBrightness ||
+                lowBatteryAppliedBlinkSpeed != settings.blinkSpeedMs ||
                 lowBatteryAppliedScreenOn != settings.screenOnEnabled
-            if (needsRestart) {
-                startOrRefreshLowBatteryLocked()
+
+            _activeMode.value = ActiveLedMode.LOW_BATTERY
+            if (!needsDispatch) {
+                return EvalOutcome()
+            }
+
+            lowBatteryAppliedBrightness = cappedBrightness
+            lowBatteryAppliedBlinkSpeed = settings.blinkSpeedMs
+            lowBatteryAppliedScreenOn = settings.screenOnEnabled
+
+            val scaledRed = MiuiLightsBinder.scaleColorBrightness(
+                LedSettings.LOW_BATTERY_RED_ARGB,
+                cappedBrightness
+            )
+            val (packedOn, packedOff) = packBreathTimings(settings.blinkSpeedMs)
+            onScheduleRefresh(HARDWARE_REFRESH_MS)
+            return EvalOutcome(
+                dispatch = HardwareDispatch(ActiveLedMode.LOW_BATTERY, scaledRed, FLASH_MODE_BREATH, packedOn, packedOff)
+            )
+        }
+
+        // 4: Idle / NONE
+        val wasActive = _activeMode.value != ActiveLedMode.NONE
+        resetLowBatteryTrackingLocked()
+        onCancelRefresh()
+        _activeMode.value = ActiveLedMode.NONE
+        return EvalOutcome(turnOff = wasActive)
+    }
+
+    private suspend fun executeOutcome(dispatch: HardwareDispatch?, turnOff: Boolean) {
+        if (dispatch == null && !turnOff) return
+
+        if (dispatch != null) {
+            if (dispatch.singleShotDurationMs != null) {
+                launchSingleShot(dispatch)
             } else {
-                _activeMode.value = ActiveLedMode.LOW_BATTERY
-            }
-            return false
-        } else {
-            val hadLowBattery = lowBatteryJob?.isActive == true
-            cancelLowBatteryLocked()
-            val wasActive = _activeMode.value != ActiveLedMode.NONE
-            _activeMode.value = ActiveLedMode.NONE
-            return hadLowBattery || wasActive
-        }
-    }
-
-    private fun startOrRefreshLowBatteryLocked() {
-        lowBatteryJob?.cancel()
-        val brightness = settings.masterBrightness
-        val screenOnAllowed = settings.screenOnEnabled
-        lowBatteryAppliedBrightness = brightness
-        lowBatteryAppliedScreenOn = screenOnAllowed
-        val scaledRed = MiuiLightsBinder.scaleColorBrightness(
-            LedSettings.LOW_BATTERY_RED_ARGB,
-            brightness
-        )
-        _activeMode.value = ActiveLedMode.LOW_BATTERY
-
-        lowBatteryJob = scope.launch {
-            val myJob = coroutineContext[Job]
-            while (isActive) {
-                if (!screenOnAllowed && isDeviceUnlocked()) {
-                    var shouldTurnOff = false
-                    mutex.withLock {
-                        if (lowBatteryJob === myJob) {
-                            cancelLowBatteryLocked()
-                            _activeMode.value = ActiveLedMode.NONE
-                            shouldTurnOff = true
-                        }
-                    }
-                    if (shouldTurnOff) safeHardwareTurnOff()
-                    return@launch
-                }
-                applyHardwareLight(
-                    colorArgb = scaledRed,
-                    flashMode = FLASH_MODE_STEADY,
-                    onMs = HARDWARE_WINDOW_MS,
-                    offMs = 0
+                applyHardwareLightWithBurstLock(
+                    colorArgb = dispatch.colorArgb,
+                    flashMode = dispatch.flashMode,
+                    onMs = dispatch.onMs,
+                    offMs = dispatch.offMs
                 )
-                if (delayWithUnlockCheck(HARDWARE_REFRESH_MS, screenOnAllowed)) {
-                    var shouldTurnOff = false
-                    mutex.withLock {
-                        if (lowBatteryJob === myJob) {
-                            cancelLowBatteryLocked()
-                            _activeMode.value = ActiveLedMode.NONE
-                            shouldTurnOff = true
-                        }
-                    }
-                    if (shouldTurnOff) safeHardwareTurnOff()
-                    return@launch
+            }
+        } else if (turnOff) {
+            safeHardwareTurnOff()
+        }
+    }
+
+    private fun launchSingleShot(dispatch: HardwareDispatch) {
+        singleShotJob?.cancel()
+        val durationMs = dispatch.singleShotDurationMs ?: return
+        singleShotJob = scope.launch {
+            val myJob = coroutineContext[Job]
+            applyHardwareLightWithBurstLock(
+                colorArgb = dispatch.colorArgb,
+                flashMode = dispatch.flashMode,
+                onMs = dispatch.onMs,
+                offMs = dispatch.offMs
+            )
+            delay(durationMs)
+            safeHardwareTurnOff()
+
+            var nextDispatch: HardwareDispatch? = null
+            var nextTurnOff = false
+            mutex.withLock {
+                if (singleShotJob !== myJob) return@withLock
+                if (dispatch.mode == ActiveLedMode.MISSED_CALL) {
+                    activeUnseenMissedCallKeys.clear()
+                } else {
+                    activeUnseenNotificationKeys.clear()
                 }
+                singleShotJob = null
+                onCancelAutoStop()
+                val outcome = evaluateLocked(forceAlertDispatch = true)
+                nextDispatch = outcome.dispatch
+                nextTurnOff = outcome.turnOff
+            }
+            executeOutcome(nextDispatch, nextTurnOff)
+        }
+    }
+
+    private suspend fun applyHardwareLightWithBurstLock(
+        colorArgb: Int,
+        flashMode: Int,
+        onMs: Int,
+        offMs: Int
+    ) {
+        onAcquireBurstWakeLock(BURST_WAKELOCK_MS)
+        try {
+            hardwareMutex.withLock {
+                if (!coroutineContext.isActive) return
+                hardware.turnOff()
+                delay(HYPER_LIGHTS_SETTLE_MS)
+                if (!coroutineContext.isActive) return
+                hardware.setCustomLight(
+                    colorArgb = colorArgb,
+                    flashMode = flashMode,
+                    onMs = onMs,
+                    offMs = offMs
+                )
+            }
+        } finally {
+            onReleaseBurstWakeLock()
+        }
+    }
+
+    private suspend fun safeHardwareTurnOff() {
+        withContext(NonCancellable) {
+            hardwareMutex.withLock {
+                hardware.turnOff()
             }
         }
     }
 
-    private fun cancelAlertLocked() {
-        alertJob?.cancel()
-        alertJob = null
-        activeAlertType = ActiveLedMode.NONE
+    private fun cancelSingleShotLocked() {
+        singleShotJob?.cancel()
+        singleShotJob = null
     }
 
-    private fun cancelLowBatteryLocked() {
-        lowBatteryJob?.cancel()
-        lowBatteryJob = null
+    private fun resetLowBatteryTrackingLocked() {
         lowBatteryAppliedBrightness = -1f
+        lowBatteryAppliedBlinkSpeed = -1
         lowBatteryAppliedScreenOn = false
     }
 
@@ -487,8 +580,8 @@ class LedStateCoordinator(
         const val HARDWARE_WINDOW_MS = 30_000
         const val HARDWARE_REFRESH_MS = 25_000L
         const val SINGLE_SHOT_STEADY_MS = 3_000
-        const val UNLOCK_CHECK_SLICE_MS = 150L
         const val HYPER_LIGHTS_SETTLE_MS = 35L
+        const val BURST_WAKELOCK_MS = 500L
 
         fun packBreathTimings(blinkSpeedMs: Int): Pair<Int, Int> {
             val cycle = blinkSpeedMs.coerceIn(

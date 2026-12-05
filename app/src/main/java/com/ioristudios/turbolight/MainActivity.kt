@@ -1,13 +1,16 @@
 package com.ioristudios.turbolight
 
+import android.app.AlarmManager
 import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -72,6 +75,7 @@ class MainActivity : ComponentActivity() {
                 var isBinderAvailable by remember { mutableStateOf(MiuiLightsBinder.isServiceAvailable()) }
                 var isNotifAccessGranted by remember { mutableStateOf(hasNotificationAccess()) }
                 var isBatteryIgnored by remember { mutableStateOf(isIgnoringBatteryOptimizations()) }
+                var isExactAlarmsGranted by remember { mutableStateOf(canScheduleExactAlarms()) }
 
                 // Refresh permission status on resume and when returning from App Picker
                 val lifecycleOwner = LocalLifecycleOwner.current
@@ -79,6 +83,7 @@ class MainActivity : ComponentActivity() {
                     isBinderAvailable = MiuiLightsBinder.isServiceAvailable()
                     isNotifAccessGranted = hasNotificationAccess()
                     isBatteryIgnored = isIgnoringBatteryOptimizations()
+                    isExactAlarmsGranted = canScheduleExactAlarms()
                     if (isNotifAccessGranted) {
                         LedNotificationListenerService.ensureBound(this@MainActivity)
                     }
@@ -97,11 +102,15 @@ class MainActivity : ComponentActivity() {
                 }
 
                 if (showAppPicker) {
+                    BackHandler { showAppPicker = false }
                     LaunchedEffect(Unit) {
                         if (installedApps.isEmpty()) {
                             isLoadingApps = true
-                            installedApps = appsRepository.loadLaunchableApps()
-                            isLoadingApps = false
+                            try {
+                                installedApps = appsRepository.loadLaunchableApps()
+                            } finally {
+                                isLoadingApps = false
+                            }
                         }
                     }
                     AppPickerScreen(
@@ -126,6 +135,7 @@ class MainActivity : ComponentActivity() {
                         isBinderAvailable = isBinderAvailable,
                         isNotificationAccessGranted = isNotifAccessGranted,
                         isBatteryOptimizationIgnored = isBatteryIgnored,
+                        isExactAlarmsGranted = isExactAlarmsGranted,
                         isTestingLed = isTestingLed,
                         onSaveChanges = {
                             if (savedSettings == null) return@DashboardScreen
@@ -152,19 +162,27 @@ class MainActivity : ComponentActivity() {
                                             val (packedOn, packedOff) = LedStateCoordinator.packBreathTimings(
                                                 draftSettings.blinkSpeedMs
                                             )
-                                            MiuiLightsBinder.setCustomLight(
+                                            val res = MiuiLightsBinder.setCustomLight(
                                                 colorArgb = scaled,
                                                 flashMode = LedStateCoordinator.FLASH_MODE_BREATH,
                                                 onMs = packedOn,
                                                 offMs = packedOff
                                             )
+                                            if (res.isSuccess && res.getOrNull() == true) {
+                                                delay(4000)
+                                            }
+                                            res
                                         } else {
-                                            MiuiLightsBinder.setCustomLight(
+                                            val res = MiuiLightsBinder.setCustomLight(
                                                 colorArgb = scaled,
                                                 flashMode = LedStateCoordinator.FLASH_MODE_STEADY,
                                                 onMs = 3000,
                                                 offMs = 0
                                             )
+                                            if (res.isSuccess && res.getOrNull() == true) {
+                                                delay(3000)
+                                            }
+                                            res
                                         }
                                     }
                                     if (result.isFailure || result.getOrNull() != true) {
@@ -173,8 +191,6 @@ class MainActivity : ComponentActivity() {
                                             "LED test failed: ${result.exceptionOrNull()?.message ?: "Binder rejected"}",
                                             Toast.LENGTH_SHORT
                                         ).show()
-                                    } else {
-                                        delay(3000)
                                     }
                                 } finally {
                                     withContext(NonCancellable + Dispatchers.IO) {
@@ -195,6 +211,14 @@ class MainActivity : ComponentActivity() {
                                 startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                             }
                         },
+                        onRequestExactAlarms = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                    data = Uri.parse("package:$packageName")
+                                }
+                                runCatching { startActivity(intent) }
+                            }
+                        },
                         onOpenAutostartSettings = {
                             val miuiAutoStart = Intent("miui.intent.action.OP_AUTO_START").apply {
                                 addCategory(Intent.CATEGORY_DEFAULT)
@@ -209,6 +233,7 @@ class MainActivity : ComponentActivity() {
                         onOpenAppPicker = { showAppPicker = true },
                         onNotificationLightToggle = { draftSettings = draftSettings.copy(notificationLightEnabled = it) },
                         onRepeatUntilSeenToggle = { draftSettings = draftSettings.copy(repeatUntilSeen = it) },
+                        onAutoStopTimeoutChange = { draftSettings = draftSettings.copy(autoStopTimeoutMinutes = it) },
                         onMasterColorChange = { draftSettings = draftSettings.copy(masterColorArgb = it) },
                         onMasterBrightnessChange = { draftSettings = draftSettings.copy(masterBrightness = it) },
                         onLightingBehaviorChange = { draftSettings = draftSettings.copy(lightingBehavior = it) },
@@ -236,5 +261,11 @@ class MainActivity : ComponentActivity() {
     private fun isIgnoringBatteryOptimizations(): Boolean {
         val pm = getSystemService(PowerManager::class.java) ?: return false
         return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun canScheduleExactAlarms(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        val am = getSystemService(AlarmManager::class.java) ?: return false
+        return am.canScheduleExactAlarms()
     }
 }
