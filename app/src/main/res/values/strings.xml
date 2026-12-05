@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Turbo Light</string>
+    <string name="notification_listener_label">Turbo Light Notification Listener</string>
+</resources>
