@@ -29,7 +29,7 @@ data class LedSettings(
 
     companion object {
         const val LOW_BATTERY_RED_ARGB: Int = 0xFFFF0000.toInt()
-        const val MIN_BRIGHTNESS: Float = 0.05f
+        const val MIN_BRIGHTNESS: Float = 0.20f
         const val MAX_BRIGHTNESS: Float = 1.0f
         const val MIN_BLINK_SPEED_MS: Int = 400
         const val MAX_BLINK_SPEED_MS: Int = 4000

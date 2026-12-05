@@ -9,6 +9,7 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -16,6 +17,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ioristudios.turbolight.data.InstalledAppInfo
 import com.ioristudios.turbolight.data.InstalledAppsRepository
 import com.ioristudios.turbolight.data.LedSettings
@@ -27,6 +31,7 @@ import com.ioristudios.turbolight.service.LedNotificationListenerService
 import com.ioristudios.turbolight.ui.AppPickerScreen
 import com.ioristudios.turbolight.ui.DashboardScreen
 import com.ioristudios.turbolight.ui.Turbo5LedTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -68,14 +73,27 @@ class MainActivity : ComponentActivity() {
                 var isNotifAccessGranted by remember { mutableStateOf(hasNotificationAccess()) }
                 var isBatteryIgnored by remember { mutableStateOf(isIgnoringBatteryOptimizations()) }
 
-                // Refresh permission status when returning to dashboard
-                LaunchedEffect(showAppPicker) {
+                // Refresh permission status on resume and when returning from App Picker
+                val lifecycleOwner = LocalLifecycleOwner.current
+                val refreshPermissions = {
                     isBinderAvailable = MiuiLightsBinder.isServiceAvailable()
                     isNotifAccessGranted = hasNotificationAccess()
                     isBatteryIgnored = isIgnoringBatteryOptimizations()
                     if (isNotifAccessGranted) {
                         LedNotificationListenerService.ensureBound(this@MainActivity)
                     }
+                }
+                DisposableEffect(lifecycleOwner) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME) {
+                            refreshPermissions()
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                }
+                LaunchedEffect(showAppPicker) {
+                    refreshPermissions()
                 }
 
                 if (showAppPicker) {
@@ -123,32 +141,43 @@ class MainActivity : ComponentActivity() {
                             scope.launch {
                                 isTestingLed = true
                                 try {
-                                    val scaled = MiuiLightsBinder.scaleColorBrightness(
-                                        draftSettings.masterColorArgb,
-                                        draftSettings.masterBrightness
-                                    )
-                                    MiuiLightsBinder.turnOff()
-                                    if (draftSettings.lightingBehavior == LightingBehavior.BLINKING) {
-                                        val (packedOn, packedOff) = LedStateCoordinator.packBreathTimings(
-                                            draftSettings.blinkSpeedMs
+                                    val result = withContext(Dispatchers.IO) {
+                                        val scaled = MiuiLightsBinder.scaleColorBrightness(
+                                            draftSettings.masterColorArgb,
+                                            draftSettings.masterBrightness
                                         )
-                                        MiuiLightsBinder.setCustomLight(
-                                            colorArgb = scaled,
-                                            flashMode = LedStateCoordinator.FLASH_MODE_BREATH,
-                                            onMs = packedOn,
-                                            offMs = packedOff
-                                        )
-                                    } else {
-                                        MiuiLightsBinder.setCustomLight(
-                                            colorArgb = scaled,
-                                            flashMode = LedStateCoordinator.FLASH_MODE_STEADY,
-                                            onMs = 3000,
-                                            offMs = 0
-                                        )
+                                        MiuiLightsBinder.turnOff()
+                                        delay(LedStateCoordinator.HYPER_LIGHTS_SETTLE_MS)
+                                        if (draftSettings.lightingBehavior == LightingBehavior.BLINKING) {
+                                            val (packedOn, packedOff) = LedStateCoordinator.packBreathTimings(
+                                                draftSettings.blinkSpeedMs
+                                            )
+                                            MiuiLightsBinder.setCustomLight(
+                                                colorArgb = scaled,
+                                                flashMode = LedStateCoordinator.FLASH_MODE_BREATH,
+                                                onMs = packedOn,
+                                                offMs = packedOff
+                                            )
+                                        } else {
+                                            MiuiLightsBinder.setCustomLight(
+                                                colorArgb = scaled,
+                                                flashMode = LedStateCoordinator.FLASH_MODE_STEADY,
+                                                onMs = 3000,
+                                                offMs = 0
+                                            )
+                                        }
                                     }
-                                    delay(3000)
+                                    if (result.isFailure || result.getOrNull() != true) {
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "LED test failed: ${result.exceptionOrNull()?.message ?: "Binder rejected"}",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else {
+                                        delay(3000)
+                                    }
                                 } finally {
-                                    withContext(NonCancellable) {
+                                    withContext(NonCancellable + Dispatchers.IO) {
                                         MiuiLightsBinder.turnOff()
                                     }
                                     isTestingLed = false
@@ -198,8 +227,10 @@ class MainActivity : ComponentActivity() {
             contentResolver,
             "enabled_notification_listeners"
         ) ?: return false
-        val expected = ComponentName(this, LedNotificationListenerService::class.java).flattenToString()
-        return enabledListeners.split(':').any { it.equals(expected, ignoreCase = true) }
+        val expected = ComponentName(this, LedNotificationListenerService::class.java)
+        return enabledListeners.split(':').any { entry ->
+            ComponentName.unflattenFromString(entry) == expected
+        }
     }
 
     private fun isIgnoringBatteryOptimizations(): Boolean {

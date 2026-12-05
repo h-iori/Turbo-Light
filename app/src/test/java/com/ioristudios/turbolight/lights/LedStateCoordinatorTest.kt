@@ -63,6 +63,7 @@ class LedStateCoordinatorTest {
         assertTrue(hardware.calls.isEmpty())
 
         coordinator.onNotificationPosted("k2", "com.whatsapp")
+        advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.NOTIFICATION, coordinator.activeMode.value)
         assertTrue(hardware.calls.isNotEmpty())
@@ -147,6 +148,7 @@ class LedStateCoordinatorTest {
         )
 
         coordinator.onNotificationPosted("k1", "com.whatsapp")
+        advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.NOTIFICATION, coordinator.activeMode.value)
         val (expectedOn, expectedOff) = LedStateCoordinator.packBreathTimings(1000)
@@ -185,6 +187,7 @@ class LedStateCoordinatorTest {
         // Lock device -> hardware breathing starts with a single packed call
         unlocked = false
         coordinator.onNotificationPosted("k2", "com.whatsapp")
+        advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.NOTIFICATION, coordinator.activeMode.value)
         assertEquals(1, hardware.calls.size)
@@ -226,6 +229,7 @@ class LedStateCoordinatorTest {
 
         // Missed call overrides notification with white color
         coordinator.onMissedCallPosted("m1")
+        advanceTimeBy(50)
         runCurrent()
         assertEquals(ActiveLedMode.MISSED_CALL, coordinator.activeMode.value)
         assertEquals(LedStateCoordinator.MISSED_CALL_WHITE_ARGB, hardware.calls.last().colorArgb)

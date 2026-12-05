@@ -17,22 +17,26 @@ import android.util.Log
 import com.ioristudios.turbolight.data.SettingsRepository
 import com.ioristudios.turbolight.lights.LedStateCoordinator
 import com.ioristudios.turbolight.lights.MiuiLightsBinder
+import java.util.concurrent.Executors
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
- * System-bound NotificationListenerService that hosts [LedStateCoordinator],
- * monitors screen/unlock/battery broadcasts, and drives the camera ring LED
- * without any foreground service notification.
+ * System-bound NotificationListenerService that hosts [LedStateCoordinator] on a
+ * single-threaded FIFO dispatcher, monitors screen/unlock/battery broadcasts,
+ * and drives the camera ring LED without any foreground service notification.
  */
 class LedNotificationListenerService : NotificationListenerService() {
 
+    private var eventDispatcher: ExecutorCoroutineDispatcher? = null
     private var listenerScope: CoroutineScope? = null
     private var coordinator: LedStateCoordinator? = null
     private var delayedUnlockJob: Job? = null
@@ -107,7 +111,9 @@ class LedNotificationListenerService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val item = sbn ?: return
         if (item.packageName == packageName) return
-        if ((item.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+        val flags = item.notification.flags
+        if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+        if ((flags and Notification.FLAG_ONGOING_EVENT) != 0) return
 
         val activeCoordinator = coordinator ?: return
         val scope = listenerScope ?: return
@@ -119,6 +125,16 @@ class LedNotificationListenerService : NotificationListenerService() {
             } else {
                 activeCoordinator.onNotificationPosted(item.key, item.packageName)
             }
+        }
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        val item = sbn ?: return
+        val activeCoordinator = coordinator ?: return
+        val scope = listenerScope ?: return
+        Log.d(TAG, "onNotificationRemoved pkg=${item.packageName} key=${item.key}")
+        scope.launch {
+            activeCoordinator.onNotificationRemoved(item.key)
         }
     }
 
@@ -137,19 +153,12 @@ class LedNotificationListenerService : NotificationListenerService() {
         return false
     }
 
-    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
-        val item = sbn ?: return
-        val activeCoordinator = coordinator ?: return
-        val scope = listenerScope ?: return
-        Log.d(TAG, "onNotificationRemoved pkg=${item.packageName} key=${item.key}")
-        scope.launch {
-            activeCoordinator.onNotificationRemoved(item.key)
-        }
-    }
-
     private fun startCoordinatorIfNeeded() {
         if (coordinator != null) return
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val dispatcher = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "TurboLight-Events").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
         val settingsRepo = SettingsRepository(applicationContext)
         val newCoordinator = LedStateCoordinator(
             scope = scope,
@@ -157,15 +166,15 @@ class LedNotificationListenerService : NotificationListenerService() {
             isDeviceUnlocked = { isScreenActivelyOn() }
         )
 
+        eventDispatcher = dispatcher
         listenerScope = scope
-        coordinator = newCoordinator
-
-        registerSystemReceivers()
 
         scope.launch {
             val initial = settingsRepo.settingsFlow.first()
             newCoordinator.onSettingsChanged(initial)
-            seedInitialDeviceState(newCoordinator)
+            seedInitialDeviceStateSync(newCoordinator)
+            coordinator = newCoordinator
+            registerSystemReceivers()
 
             settingsRepo.settingsFlow.collect { updated ->
                 newCoordinator.onSettingsChanged(updated)
@@ -182,13 +191,20 @@ class LedNotificationListenerService : NotificationListenerService() {
         }
         val activeCoordinator = coordinator
         coordinator = null
-        if (activeCoordinator != null) {
-            kotlinx.coroutines.runBlocking {
-                runCatching { activeCoordinator.shutdown() }
-            }
-        }
         listenerScope?.cancel()
         listenerScope = null
+        if (activeCoordinator != null) {
+            Thread {
+                kotlinx.coroutines.runBlocking {
+                    runCatching { activeCoordinator.shutdown() }
+                }
+                eventDispatcher?.close()
+                eventDispatcher = null
+            }.start()
+        } else {
+            eventDispatcher?.close()
+            eventDispatcher = null
+        }
     }
 
     private fun registerSystemReceivers() {
@@ -200,24 +216,22 @@ class LedNotificationListenerService : NotificationListenerService() {
             addAction(Intent.ACTION_BATTERY_CHANGED)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(systemEventReceiver, filter, RECEIVER_EXPORTED)
+            registerReceiver(systemEventReceiver, filter, RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(systemEventReceiver, filter)
         }
         receiverRegistered = true
     }
 
-    private fun seedInitialDeviceState(target: LedStateCoordinator) {
+    private suspend fun seedInitialDeviceStateSync(target: LedStateCoordinator) {
         val screenOn = isScreenActivelyOn()
         val stickyBattery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = stickyBattery?.let { extractBatteryPercent(it) } ?: -1
         val charging = stickyBattery?.let { isBatteryCharging(it) } ?: false
 
-        listenerScope?.launch {
-            target.onScreenStateChanged(screenOn)
-            if (level >= 0) {
-                target.onBatteryStateChanged(level, charging)
-            }
+        target.onScreenStateChanged(screenOn)
+        if (level >= 0) {
+            target.onBatteryStateChanged(level, charging)
         }
     }
 
@@ -251,7 +265,8 @@ class LedNotificationListenerService : NotificationListenerService() {
             "com.android.dialer",
             "com.android.contacts",
             "com.android.incallui",
-            "com.miui.contacts"
+            "com.miui.contacts",
+            "com.android.server.telecom"
         )
 
         @Volatile

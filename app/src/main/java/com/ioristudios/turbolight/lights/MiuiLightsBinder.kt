@@ -91,7 +91,8 @@ object MiuiLightsBinder : LedHardwareController {
      * Scales the RGB channels of [colorArgb] by [brightness] in [0.05f, 1.0f], preserving opaque alpha.
      */
     fun scaleColorBrightness(colorArgb: Int, brightness: Float): Int {
-        val clamped = brightness.coerceIn(0.05f, 1.0f)
+        val safeBrightness = if (brightness.isNaN()) 0.8f else brightness
+        val clamped = safeBrightness.coerceIn(0.05f, 1.0f)
         val r = (((colorArgb ushr 16) and 0xFF) * clamped).roundToInt().coerceIn(0, 255)
         val g = (((colorArgb ushr 8) and 0xFF) * clamped).roundToInt().coerceIn(0, 255)
         val b = ((colorArgb and 0xFF) * clamped).roundToInt().coerceIn(0, 255)
